@@ -10,7 +10,7 @@ from olmo_core.optim import OLMoDDPOptimizerConfig
 from olmo_core.train.train_module import transformer as train_transformer
 from olmo_core.train.train_module.transformer import config as train_config
 
-from miles.backends.core_utils import data, fla_compat, fla_conv_compat
+from miles.backends.core_utils import data, emo_compat, fla_compat, fla_conv_compat
 from miles.backends.core_utils.timing import startup_stage
 
 
@@ -19,8 +19,9 @@ def register_hf_classes():
 
 
 def model_config_from_hf(hf, options):
+    # The pinned builder rejects EMo metadata; a global-top-k EMo checkpoint builds as an ordinary MoE model.
     return olmo3.build_olmo3_moe_config_from_hf_config(
-        hf,
+        emo_compat.without_global_emo(hf),
         dtype=core_config.DType.bfloat16,
         attention_backend=attention.AttentionBackendName(options.attention_backend),
         router_aux_loss_weight=options.router_aux_loss_weight,
