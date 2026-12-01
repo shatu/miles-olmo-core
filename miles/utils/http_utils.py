@@ -196,6 +196,21 @@ class GeneralHttpClientProvider:
         return client
 
 
+class FreshConnectionHttpClientProvider(GeneralHttpClientProvider):
+    """A client that opens a new connection for every request and keeps none idle.
+
+    httpcore 1.0.9 hands a request an idle pooled connection, then yields before marking it active. If the event loop
+    is blocked for longer than the keep-alive expiry (httpx's 5 s) inside that window, the next request's pool
+    maintenance sees the connection as expired and closes it, and a request that has meanwhile started on it fails
+    with httpx.ReadError although the server closed nothing. With no idle connections there is nothing to expire.
+    The trainer's weight-bucket requests use it: 20 s loop stalls after checkpoint saves turned into ReadErrors that
+    ended A4B runs (01M8RNZ1Y9 after the step-39 and step-59 saves, 01M86732NA after 119 and 139).
+    """
+
+    _LIMITS = httpx.Limits(max_connections=None, max_keepalive_connections=0)
+    _clients: dict[asyncio.AbstractEventLoop, httpx.AsyncClient] = {}
+
+
 # TODO: the client below is not general — it carries a rollout-specific connection limit and an
 # optional ray-distributed POST path. Rename it (or fold it into GeneralHttpClientProvider with the
 # limit as an argument) once the rollout request path is reworked.

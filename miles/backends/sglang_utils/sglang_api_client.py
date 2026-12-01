@@ -83,12 +83,20 @@ class SGLangApiClient:
     def _headers(self) -> dict[str, str]:
         return _compute_headers(self.api_key)
 
-    async def _make_request(self, endpoint: str, payload: dict | None = None, *, timeout: float | None = None):
+    async def _make_request(
+        self,
+        endpoint: str,
+        payload: dict | None = None,
+        *,
+        timeout: float | None = None,
+        client: httpx.AsyncClient | None = None,
+    ):
         """Make a POST request to the specified endpoint with the given payload.
 
         Args:
             endpoint: The API endpoint to call
             payload: The JSON payload to send (default: empty dict)
+            client: The HTTP client to send it with (default: the shared keep-alive client)
 
         Returns:
             The JSON response from the server
@@ -96,7 +104,12 @@ class SGLangApiClient:
         url = f"{self.server_url}/{endpoint}"
         bound: dict[str, float] = {} if timeout is None else dict(timeout=timeout)
         response = await infra_timeouts.request(
-            GeneralHttpClientProvider.client(), "post", url, json=payload or {}, headers=self._headers, **bound
+            client or GeneralHttpClientProvider.client(),
+            "post",
+            url,
+            json=payload or {},
+            headers=self._headers,
+            **bound,
         )
         try:
             response.raise_for_status()

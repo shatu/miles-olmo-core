@@ -1,5 +1,6 @@
 """Core publication using the flattened NCCL protocol qualified by olmo-miles."""
 
+import contextlib
 import faulthandler
 import functools
 import os
@@ -11,9 +12,17 @@ from torch import distributed as dist
 
 from miles.backends.core_utils.publication import transport
 from miles.backends.training_utils.weight_update.protocols.cuda_ipc import FlattenedTensorBucket
-from miles.utils import async_utils, logger_utils
+from miles.utils import async_utils, http_utils, logger_utils
 
 logger = logger_utils.setup_logger(__name__)
+
+UPDATE_DUMP_S = 60
+# One bucket normally takes ~0.05 s. Dump every thread's stack while one takes longer, to show what blocks the loop
+# thread for ~20 s on the first publication after a checkpoint save (cause still unknown).
+BUCKET_DUMP_S = 5
+# Warn when the bucket requests take this long to start: the event-loop thread was blocked.
+SLOW_DISPATCH_S = 2.0
+_update_watchdog = False
 
 
 def trace(phase, **details):
@@ -33,25 +42,48 @@ def diagnose_update(function):
 
     @functools.wraps(function)
     def wrapped(*args, **kwargs):
+        global _update_watchdog
         if os.environ.get("OI_MILES_PUBLICATION_DIAGNOSTICS") != "1":
             return function(*args, **kwargs)
         # Ray's driver deadline can otherwise kill an actor before the NCCL
         # watchdog reports the collective or host operation it is waiting on.
-        faulthandler.dump_traceback_later(60, repeat=True)
+        faulthandler.dump_traceback_later(UPDATE_DUMP_S, repeat=True)
+        _update_watchdog = True
         trace("update_start")
         try:
             return function(*args, **kwargs)
         finally:
+            _update_watchdog = False
             faulthandler.cancel_dump_traceback_later()
             trace("update_exit")
 
     return wrapped
 
 
-# Every engine must have its bucket request before the trainer enters the broadcast. dist.broadcast(...).wait() can
-# block for a long time while holding the GIL, and then the loop thread cannot send the remaining requests, so those
-# engines never join the collective: on A4B the first push after a save stalled 19.8 s with half the requests unsent,
-# and the waiting engines' requests failed with httpx.ReadError (01M8QTNCX3 step 39; v2 01M86732NA steps 119, 139).
+@contextlib.contextmanager
+def bucket_watchdog():
+    """With diagnostics on, dump every thread's stack each BUCKET_DUMP_S while one bucket is in flight.
+
+    faulthandler's timer thread needs no GIL, so the dump also names a thread that holds it. Afterwards the update's
+    own watchdog is restored, or the timer is cancelled outside an update.
+    """
+    if os.environ.get("OI_MILES_PUBLICATION_DIAGNOSTICS") != "1":
+        yield
+        return
+    faulthandler.dump_traceback_later(BUCKET_DUMP_S, repeat=True)
+    try:
+        yield
+    finally:
+        if _update_watchdog:
+            faulthandler.dump_traceback_later(UPDATE_DUMP_S, repeat=True)
+        else:
+            faulthandler.cancel_dump_traceback_later()
+
+
+# Every engine's bucket request starts before the trainer enters the broadcast, which the engines must all join.
+# The first publication after a checkpoint save has twice blocked the trainer's event-loop thread for ~20 s mid-way
+# through starting a bucket's requests (01M8RNZ1Y9 steps 39, 59). The requests then go out late; they used to fail
+# with httpx.ReadError from a pooled-connection race, which request_bucket's fresh-connection client avoids.
 DISPATCH_TIMEOUT_S = 60.0
 SEND_SETTLE_S = 0.003
 
@@ -81,13 +113,15 @@ class Dispatched:
 async def request_bucket(engine, payload, engine_index, dispatched=None):
     if dispatched is not None:
         dispatched.mark()
+    # A new connection per request: a pooled one can be closed under the request after a loop stall (http_utils).
+    client = http_utils.FreshConnectionHttpClientProvider.client()
     if os.environ.get("OI_MILES_PUBLICATION_DIAGNOSTICS") != "1":
-        return await engine._make_request("update_weights_from_distributed", payload)
+        return await engine._make_request("update_weights_from_distributed", payload, client=client)
     identity = dict(engine_index=engine_index, address=getattr(engine, "server_url", "unknown"))
     trace("engine_request_start", **identity)
     started = time.monotonic()
     try:
-        result = await engine._make_request("update_weights_from_distributed", payload)
+        result = await engine._make_request("update_weights_from_distributed", payload, client=client)
     except BaseException as error:
         trace("engine_request_error", **identity, error_type=type(error).__name__)
         raise
@@ -136,21 +170,30 @@ class FlattenedDistributedUpdater(transport.DistributedUpdater):
         # The pinned engine's public wrapper does not expose load_format.
         # This is the same HTTP request contract used by olmo-miles direct export.
         started = time.perf_counter()
-        dispatched = Dispatched(len(self.rollout_engines))
-        pending = [
-            async_utils.submit(request_bucket(engine, payload, index, dispatched))
-            for index, engine in enumerate(self.rollout_engines)
-        ]
-        if not dispatched.wait(DISPATCH_TIMEOUT_S):
-            logger.warning(
-                "Only some weight-bucket requests started within %.0f s; broadcasting anyway", DISPATCH_TIMEOUT_S
-            )
-        time.sleep(SEND_SETTLE_S)  # lets the loop thread write the requests the coroutines just started
-        trace("broadcast_start", bytes=expected, engines=len(pending))
-        dist.broadcast(flat, 0, group=self._model_update_groups, async_op=True).wait()
-        broadcast_done = time.perf_counter()
-        trace("broadcast_complete", seconds=broadcast_done - started)
-        results = async_utils.wait_futures(pending)
+        with bucket_watchdog():
+            dispatched = Dispatched(len(self.rollout_engines))
+            pending = [
+                async_utils.submit(request_bucket(engine, payload, index, dispatched))
+                for index, engine in enumerate(self.rollout_engines)
+            ]
+            if not dispatched.wait(DISPATCH_TIMEOUT_S):
+                logger.warning(
+                    "Only some weight-bucket requests started within %.0f s; broadcasting anyway", DISPATCH_TIMEOUT_S
+                )
+            dispatch_seconds = time.perf_counter() - started
+            if dispatch_seconds >= SLOW_DISPATCH_S:
+                logger.warning(
+                    "Weight-bucket requests took %.1f s to start (%s tensors from %s): the event-loop thread was blocked",
+                    dispatch_seconds,
+                    len(names),
+                    names[0],
+                )
+            time.sleep(SEND_SETTLE_S)  # lets the loop thread write the requests the coroutines just started
+            trace("broadcast_start", bytes=expected, engines=len(pending))
+            dist.broadcast(flat, 0, group=self._model_update_groups, async_op=True).wait()
+            broadcast_done = time.perf_counter()
+            trace("broadcast_complete", seconds=broadcast_done - started)
+            results = async_utils.wait_futures(pending)
         finished = time.perf_counter()
         trace("engine_load_complete", seconds=finished - broadcast_done)
         self.last_bucket_timing = {
