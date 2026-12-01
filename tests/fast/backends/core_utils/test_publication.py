@@ -85,3 +85,41 @@ def test_flattened_broadcast_preserves_mixed_dtypes_and_order(monkeypatch):
     remote.return_value = {"success": False, "message": "load rejected"}
     with pytest.raises(RuntimeError, match="load rejected"):
         updater.update_bucket_weights(tensors, weight_version=8)
+
+
+def test_dispatched_counts_every_request():
+    dispatched = publication.Dispatched(3)
+    assert not dispatched.wait(0.01)
+    for _ in range(3):
+        dispatched.mark()
+    assert dispatched.wait(0.01)
+    assert publication.Dispatched(0).wait(0)
+
+
+def test_every_engine_request_starts_before_the_broadcast(monkeypatch):
+    """The trainer enters dist.broadcast only after all engines' bucket requests are handed to the loop
+    (01M8QTNCX3: a GIL-holding broadcast wait left half the requests unsent for 19.8 s)."""
+    started = []
+
+    def engine(index):
+        async def make_request(operation, payload):
+            started.append(index)
+            await asyncio.sleep(0.01)
+            return {"success": True}
+
+        return SimpleNamespace(_make_request=make_request)
+
+    updater = publication.FlattenedDistributedUpdater.__new__(publication.FlattenedDistributedUpdater)
+    updater._is_src_rank = True
+    updater._group_name = "test"
+    updater._model_update_groups = object()
+    updater.rollout_engines = [engine(i) for i in range(16)]
+    seen_at_broadcast = []
+
+    def broadcast(*args, **kwargs):
+        seen_at_broadcast.append(sorted(started))
+        return SimpleNamespace(wait=lambda: None)
+
+    monkeypatch.setattr(publication.dist, "broadcast", broadcast)
+    updater.update_bucket_weights([("w", torch.ones(4, dtype=torch.bfloat16))], weight_version=1)
+    assert seen_at_broadcast == [list(range(16))]

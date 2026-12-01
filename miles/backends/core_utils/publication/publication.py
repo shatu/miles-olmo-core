@@ -4,6 +4,7 @@ import faulthandler
 import functools
 import os
 import socket
+import threading
 import time
 
 from torch import distributed as dist
@@ -47,7 +48,39 @@ def diagnose_update(function):
     return wrapped
 
 
-async def request_bucket(engine, payload, engine_index):
+# Every engine must have its bucket request before the trainer enters the broadcast. dist.broadcast(...).wait() can
+# block for a long time while holding the GIL, and then the loop thread cannot send the remaining requests, so those
+# engines never join the collective: on A4B the first push after a save stalled 19.8 s with half the requests unsent,
+# and the waiting engines' requests failed with httpx.ReadError (01M8QTNCX3 step 39; v2 01M86732NA steps 119, 139).
+DISPATCH_TIMEOUT_S = 60.0
+SEND_SETTLE_S = 0.003
+
+
+class Dispatched:
+    """Counts bucket requests that have been handed to the event loop; the trainer waits for all before broadcasting."""
+
+    def __init__(self, expected):
+        self.expected = expected
+        self._count = 0
+        self._lock = threading.Lock()
+        self._all = threading.Event()
+        if expected <= 0:
+            self._all.set()
+
+    def mark(self):
+        with self._lock:
+            self._count += 1
+            if self._count >= self.expected:
+                self._all.set()
+
+    def wait(self, timeout):
+        # Event.wait releases the GIL, so the loop thread keeps sending while the trainer waits.
+        return self._all.wait(timeout)
+
+
+async def request_bucket(engine, payload, engine_index, dispatched=None):
+    if dispatched is not None:
+        dispatched.mark()
     if os.environ.get("OI_MILES_PUBLICATION_DIAGNOSTICS") != "1":
         return await engine._make_request("update_weights_from_distributed", payload)
     identity = dict(engine_index=engine_index, address=getattr(engine, "server_url", "unknown"))
@@ -103,10 +136,16 @@ class FlattenedDistributedUpdater(transport.DistributedUpdater):
         # The pinned engine's public wrapper does not expose load_format.
         # This is the same HTTP request contract used by olmo-miles direct export.
         started = time.perf_counter()
+        dispatched = Dispatched(len(self.rollout_engines))
         pending = [
-            async_utils.submit(request_bucket(engine, payload, index))
+            async_utils.submit(request_bucket(engine, payload, index, dispatched))
             for index, engine in enumerate(self.rollout_engines)
         ]
+        if not dispatched.wait(DISPATCH_TIMEOUT_S):
+            logger.warning(
+                "Only some weight-bucket requests started within %.0f s; broadcasting anyway", DISPATCH_TIMEOUT_S
+            )
+        time.sleep(SEND_SETTLE_S)  # lets the loop thread write the requests the coroutines just started
         trace("broadcast_start", bytes=expected, engines=len(pending))
         dist.broadcast(flat, 0, group=self._model_update_groups, async_op=True).wait()
         broadcast_done = time.perf_counter()
