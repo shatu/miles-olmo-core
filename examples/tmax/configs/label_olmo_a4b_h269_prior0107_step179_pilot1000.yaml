@@ -1,0 +1,47 @@
+# pass@k of the H269 curriculum run's step-180 HF snapshot (tmax_rl_olmo_a4b_h269_prior0107_async_64k_lr1e5_20261201_033403, 01M8QTNBQPEJG7D24KBBJBS6AK, hf/step_179)
+# on the labeling pilot's 1,000 held-out tasks, exactly as the baseline (label_olmo_a4b_h269_jointc18_pilot1000.yaml,
+# 01M8PVEGZ1: pass@1 45.7%, pass@8 76.9%): rollout-only, 8 samples per task. None of the pilot's tasks is in either
+# H269 RL pool or any rollout so far, so this measures held-out, in-distribution transfer.
+exp_name: tmax_label_olmo_a4b_h269_prior0107_step179_pilot1000
+hf_path: /weka/oe-adapt-default/allennlp/deletable_checkpoint_states/shashankg/miles/tmax_rl_olmo_a4b_h269_prior0107_async_64k_lr1e5_20261201_033403/checkpoints/hf/step_179
+model_name: olmo35-tiny-h250-b2e                 # the Olmo 3.5 family name; hf_path picks the checkpoint
+rollout_only: true
+skip_labeled: true
+prompt_file: /weka/oe-adapt-default/shashankg/miles_tmax/datasets/tmax-15k-open-instruct/miles_prompts_olmo_pilot1000.jsonl
+asynchronous: true
+sglang_radix_cache: true
+sglang_max_running_requests: 32                # A4B on one B300 per engine: 144 GB of weights, 140 MiB of KDA state per sequence
+sglang_mem_fraction_static: 0.85
+sglang_max_mamba_cache_size: 192               # > 5 x 32 running requests (radix cache)
+rollout_routing_replay: false                 # nothing trains on the routing
+sandbox_backend: gateway                      # containers on the fleet behind beaker.gateway_registry
+num_gpus_per_node: 8
+train_gpus: 2                                 # ignored: rollout_only serves on all rollout_gpus
+rollout_gpus: 8
+expert_parallel_size: 2
+rollout_batch_size: 32
+n_samples_per_prompt: 8
+max_seq_len: 65536
+rollout_max_response_len: 16384
+episode_timeout_s: 7200
+filter_zero_std: false
+save_interval: 1000
+data_dir: /weka/oe-adapt-default/shashankg/miles_tmax/datasets
+output_dir: /weka/oe-adapt-default/allennlp/deletable_checkpoint_states/shashankg/miles
+trace_dir: /weka/oe-adapt-default/allennlp/deletable_rollouts/miles
+
+beaker:
+  launcher: examples/tmax/run_tmax_olmo.py
+  cluster: ai2/holmes
+  workspace: ai2/oe-agents-holmes
+  budget: ai2/oe-omai
+  priority: urgent
+  min_runtime: 8h
+  retries: 10
+  gpus: 8
+  shared_memory: 512GiB
+  image: beaker:shashankg/miles-olmo-bfb2f1bf7a
+  weka: [nora-default, oe-adapt-default, olmo-3p5-post-checkpoints]
+  dockerhub_username: shashankg209
+  gateway_registry: head+sqlite:///weka/oe-adapt-default/gfaria/primebeaker/registries/podman-jupiter128-20261105.sqlite3
+  gateway_min_replicas: 64
