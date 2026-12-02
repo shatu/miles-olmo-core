@@ -1,0 +1,84 @@
+# Continuation of the H269 curriculum run tmax_rl_olmo_a4b_h269_prior0107_async_64k_lr1e5_20261201_033403
+# (01M8QTNBQPEJG7D24KBBJBS6AK) from its committed step-200 checkpoint to step 400: submit with
+# --exp-name tmax_rl_olmo_a4b_h269_prior0107_async_64k_lr1e5_20261201_033403 so it resumes that checkpoint directory,
+# data cursor (about 3,100 of the 5,306 pool tasks unused at step 200) and W&B run. Only num_rollout differs from
+# rl_olmo_a4b_h269_prior0107_async_64k_lr1e5.yaml; the code adds the post-save publication fix (974b0724).
+# Terminal RL for the Olmo 3.5 A4B checkpoint of ledger H269 (joint-c18, hf_u13121, 262K context; generation_config
+# already has eos_token_id [100265, 100257]). Start: TB Lite pass@1 31.6% / pass@5 57.0% (01M8PVGKSX; H259 17.4% / 37.0%)
+# and pilot pass@1 45.7% (01M8PVEGZ1; H259 14.2%).
+# Recipe and layout of the H259 serious run v2 (rl_olmo_a4b_h259_easy1024ext_async_64k_lr1e5_v2.yaml, 01M86732NA): async,
+# 8 prompts x 32 samples with active sampling, staleness 4, lr 1e-5, 64K, 1 trainer node (EP8) + 16 one-GPU engines,
+# checkpoints and HF snapshots every 20 steps. Two changes from that run, both qualified separately:
+#   - 512 samples in flight (v2: 256) on the agent-worker pool (shatu/miles PR #11 ported; smoke 01M88XCHQH: steps 2-12
+#     mean 5.9 vs 8.7 min, 0 collect errors over ~6,300 episodes);
+#   - the trainer pauses the garbage collector during weight publication and collects after each save (10c8600b), the
+#     fix for v2's crashes on the first publication after the step-119 and step-139 saves.
+# Pool (miles_prompts_olmo_h269_prior0107.jsonl, 5,306 tasks, shuffled with seed 0): TMax-15k tasks with a Qwen prior in
+# [0.1, 0.7), none of the labeling pilot's 1,000 (held out). On the pilot, H269's pass@1 there is 18% (0.1-0.3), 29%
+# (0.3-0.5) and 50% (0.5-0.7), 51-87% of tasks solved sometimes; prior >= 0.7 is mostly solved every time (61-80% pass@1)
+# and < 0.1 mostly never (3%). Prompt length matters little for H269 (shortest third 55%, longest 38%).
+exp_name: tmax_rl_olmo_a4b_h269_prior0107_async_64k_lr1e5
+hf_path: /weka/olmo-3p5-post-checkpoints/abhishekr/h269/joint-c18/hf_u13121-ctx262144
+num_nodes: 3
+sandbox_backend: gateway                      # containers on the fleet behind beaker.gateway_registry
+model_name: olmo35-tiny-h250-b2e
+prompt_file: /weka/oe-adapt-default/shashankg/miles_tmax/datasets/tmax-15k-open-instruct/miles_prompts_olmo_h269_prior0107.jsonl
+rollout_shuffle: false                        # the file is already shuffled (seed 0)
+num_gpus_per_node: 8
+train_gpus: 8                                 # node 1: the trainer, EP8
+rollout_gpus: 16                              # nodes 2-3: 16 one-GPU engines
+expert_parallel_size: 8
+asynchronous: true
+rollout_batch_size: 8                         # --num_unique_prompts_rollout 8
+n_samples_per_prompt: 32                      # --num_samples_per_prompt_rollout 32
+num_rollout: 400 
+max_seq_len: 65536                            # the TMax recipe's context; trained fine on EP8 in 01M85KEEWA
+rollout_max_response_len: 16384               # --per_turn_max_tokens 16384
+max_steps: 64                                 # --max_steps 64
+episode_timeout_s: 1800
+filter_zero_std: true                         # --active_sampling
+max_weight_staleness: 4                       # groups older than --async_steps 4 are dropped
+async_max_concurrent_samples: 512             # 32 per engine on the agent-worker pool (smoke 01M88XCHQH)
+async_data_buffer_capacity_factor: 4          # --async_steps 4: generation runs at most 4 steps ahead
+sglang_mem_fraction_static: 0.85
+sglang_radix_cache: true                      # partitioned per rollout call (upstream namespaced cache)
+sglang_max_running_requests: 32                # A4B on one B300: 144 GB of weights, 140 MiB of KDA state per sequence
+sglang_max_mamba_cache_size: 192
+sandbox_start_concurrency: 64                 # concurrent container starts on the fleet, rollout-wide
+start_failure: drop                           # a container the fleet cannot start drops its group (prod_4node_gateway)
+lr: 1.0e-5
+save_interval: 20                             # about 1 TB per native checkpoint with Adam state
+hf_snapshot_every: 20                         # HF exports (145 GB) for pass@k evaluation on the pilot's 1,000 tasks
+extra_args: "--distributed-timeout-minutes 120 --sglang-watchdog-timeout 1800 --log-probs-chunk-size 1024 --train-env-vars '{\"PYTORCH_CUDA_ALLOC_CONF\":\"expandable_segments:True\"}'"
+data_dir: /weka/oe-adapt-default/shashankg/miles_tmax/datasets
+output_dir: /weka/oe-adapt-default/allennlp/deletable_checkpoint_states/shashankg/miles
+trace_dir: /weka/oe-adapt-default/allennlp/deletable_rollouts/miles
+dump_training_data: true                      # --save_traces + --save_trainer_logprobs: each step's batch, tokens on
+wandb_project: oe-general-agents
+wandb_entity: ai2-llm
+
+beaker:
+  launcher: examples/tmax/run_tmax_olmo.py
+  cluster: ai2/holmes
+  workspace: ai2/oe-agents-holmes
+  budget: ai2/oe-omai
+  priority: urgent
+  min_runtime: 8h
+  retries: 10                                 # a retry resumes from exp_name's checkpoint
+  nodes: 3
+  gpus: 8
+  shared_memory: 512GiB
+  image: beaker:shashankg/miles-olmo-bfb2f1bf7a
+  weka: [nora-default, oe-adapt-default, olmo-3p5-post-checkpoints]
+  dockerhub_username: shashankg209
+  # The fleet's head registry: the head starts a gateway from it and waits for enough replicas (512 sandboxes / 8 each).
+  gateway_registry: head+sqlite:///weka/oe-adapt-default/gfaria/primebeaker/registries/podman-jupiter128-20261105.sqlite3
+  gateway_min_replicas: 64
+  keep_last_n_checkpoints: 1                  # about 1 TB each with Adam state
+  env:
+    MILES_SESSION_REQUEST_TIMEOUT_S: 1800      # collect samples: up to 30 min (600 s aborted 23-35% of v1's groups)
+    RAY_HEAD_WAIT_S: 1800                     # the Olmo head is up within minutes; a stale leader fails fast
+    NCCL_DEBUG: WARN                          # mason's default is ERROR, which hides why a collective stalls
+    NCCL_CUMEM_ENABLE: "1"                     # as open-instruct's MILES launcher: trainer and engines
+    NCCL_NVLS_ENABLE: "0"                      # as SGLang's engine default there; Miles' Ray backend would set 1
+    OI_MILES_PUBLICATION_DIAGNOSTICS: "1"     # per-rank export/bucket progress markers, in case a push stalls
