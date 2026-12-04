@@ -4,6 +4,7 @@ import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
+import httpx
 import pytest
 import torch
 from miles.backends.core_utils.publication import publication
@@ -144,6 +145,56 @@ def test_bucket_requests_use_a_client_without_idle_connections(monkeypatch, diag
     assert remote.await_args.kwargs["client"] is fresh
     assert fresh is not shared
     assert http_utils.FreshConnectionHttpClientProvider._LIMITS.max_keepalive_connections == 0
+
+
+def _connect_failure(kind):
+    request = httpx.Request("POST", "http://engine-node:12345/update_weights_from_distributed")
+    return kind("connect failed", request=request)
+
+
+@pytest.mark.parametrize("diagnostics", ["0", "1"])
+def test_bucket_request_retries_a_connection_that_never_opened(monkeypatch, diagnostics):
+    """Right after a checkpoint save, opening a connection to the engines timed out on every engine at once
+    (01M8X45S9K steps 99 and 139, 01M8WNPFEY step 319). The request never reached the engine, so it is sent again."""
+    monkeypatch.setenv("OI_MILES_PUBLICATION_DIAGNOSTICS", diagnostics)
+    monkeypatch.setattr(publication, "trace", Mock())
+    monkeypatch.setattr(publication, "CONNECT_RETRY_S", 0.0)
+    remote = AsyncMock(
+        side_effect=[_connect_failure(httpx.ConnectTimeout), _connect_failure(httpx.ConnectError), {"success": True}]
+    )
+    engine = SimpleNamespace(server_url="http://engine-node:12345", _make_request=remote)
+    assert asyncio.run(publication.request_bucket(engine, {"names": ["w"]}, 3)) == {"success": True}
+    assert remote.await_count == 3
+    for call in remote.await_args_list:
+        assert call.args == ("update_weights_from_distributed", {"names": ["w"]})
+
+
+def test_bucket_request_gives_up_after_the_connect_attempts(monkeypatch):
+    monkeypatch.setattr(publication, "CONNECT_RETRY_S", 0.0)
+    remote = AsyncMock(side_effect=_connect_failure(httpx.ConnectTimeout))
+    engine = SimpleNamespace(server_url="http://engine-node:12345", _make_request=remote)
+    with pytest.raises(httpx.ConnectTimeout):
+        asyncio.run(publication.request_bucket(engine, {}, 0))
+    assert remote.await_count == publication.CONNECT_ATTEMPTS
+
+
+@pytest.mark.parametrize("error", [httpx.ReadError, httpx.ReadTimeout, httpx.RemoteProtocolError])
+def test_bucket_request_is_not_resent_once_it_may_have_reached_the_engine(monkeypatch, error):
+    """Only a connection that never opened is retried: an engine that got the request may already be in the
+    broadcast, and a second request would desynchronize it."""
+    monkeypatch.setattr(publication, "CONNECT_RETRY_S", 0.0)
+    remote = AsyncMock(side_effect=_connect_failure(error))
+    engine = SimpleNamespace(server_url="http://engine-node:12345", _make_request=remote)
+    with pytest.raises(error):
+        asyncio.run(publication.request_bucket(engine, {}, 0))
+    remote.assert_awaited_once()
+
+
+def test_bucket_client_waits_longer_to_connect():
+    timeout = http_utils.FreshConnectionHttpClientProvider._TIMEOUT
+    assert timeout.connect == 60.0
+    assert timeout.read is None
+    assert http_utils.GeneralHttpClientProvider._TIMEOUT.connect == 10.0
 
 
 @pytest.mark.parametrize("inside_update", [False, True])

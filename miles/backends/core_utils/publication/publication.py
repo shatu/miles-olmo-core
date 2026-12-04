@@ -1,5 +1,6 @@
 """Core publication using the flattened NCCL protocol qualified by olmo-miles."""
 
+import asyncio
 import contextlib
 import faulthandler
 import functools
@@ -8,6 +9,7 @@ import socket
 import threading
 import time
 
+import httpx
 from torch import distributed as dist
 
 from miles.backends.core_utils.publication import transport
@@ -110,18 +112,48 @@ class Dispatched:
         return self._all.wait(timeout)
 
 
+# The first publication after a checkpoint save can find the engines unreachable for a while: bucket requests failed
+# with httpx.ConnectTimeout on every engine at once while the trainer's loop thread sat idle (01M8X45S9K after the
+# step-99 and step-139 saves, 01M8WNPFEY after the step-319 save), most likely while the save's writeback still
+# saturates the trainer node's network. A request whose connection never opened never reached the engine, so it is
+# safe to send again; the engines that did receive theirs wait in the broadcast meanwhile.
+CONNECT_ATTEMPTS = 5
+CONNECT_RETRY_S = 2.0
+
+
+async def _send_bucket(engine, payload, client, identity):
+    for attempt in range(1, CONNECT_ATTEMPTS + 1):
+        try:
+            return await engine._make_request("update_weights_from_distributed", payload, client=client)
+        except (httpx.ConnectError, httpx.ConnectTimeout) as error:
+            if attempt == CONNECT_ATTEMPTS:
+                raise
+            delay = CONNECT_RETRY_S * attempt
+            logger.warning(
+                "Weight-bucket request to engine %s (%s) could not connect (%s, attempt %d/%d); retrying in %.0f s",
+                identity["engine_index"],
+                identity["address"],
+                type(error).__name__,
+                attempt,
+                CONNECT_ATTEMPTS,
+                delay,
+            )
+            trace("engine_request_retry", **identity, error_type=type(error).__name__, attempt=attempt)
+            await asyncio.sleep(delay)
+
+
 async def request_bucket(engine, payload, engine_index, dispatched=None):
     if dispatched is not None:
         dispatched.mark()
     # A new connection per request: a pooled one can be closed under the request after a loop stall (http_utils).
     client = http_utils.FreshConnectionHttpClientProvider.client()
-    if os.environ.get("OI_MILES_PUBLICATION_DIAGNOSTICS") != "1":
-        return await engine._make_request("update_weights_from_distributed", payload, client=client)
     identity = dict(engine_index=engine_index, address=getattr(engine, "server_url", "unknown"))
+    if os.environ.get("OI_MILES_PUBLICATION_DIAGNOSTICS") != "1":
+        return await _send_bucket(engine, payload, client, identity)
     trace("engine_request_start", **identity)
     started = time.monotonic()
     try:
-        result = await engine._make_request("update_weights_from_distributed", payload, client=client)
+        result = await _send_bucket(engine, payload, client, identity)
     except BaseException as error:
         trace("engine_request_error", **identity, error_type=type(error).__name__)
         raise

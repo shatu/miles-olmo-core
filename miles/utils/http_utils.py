@@ -205,8 +205,18 @@ class FreshConnectionHttpClientProvider(GeneralHttpClientProvider):
     with httpx.ReadError although the server closed nothing. With no idle connections there is nothing to expire.
     The trainer's weight-bucket requests use it: 20 s loop stalls after checkpoint saves turned into ReadErrors that
     ended A4B runs (01M8RNZ1Y9 after the step-39 and step-59 saves, 01M86732NA after 119 and 139).
+
+    Opening a connection can itself take longer than the shared client's 10 s right after a checkpoint save, so this
+    client allows 60 s; publication.request_bucket also retries a request whose connection never opened.
     """
 
+    _CONNECT_TIMEOUT = 60.0
+    _TIMEOUT = httpx.Timeout(
+        connect=_CONNECT_TIMEOUT,
+        read=None,
+        write=GeneralHttpClientProvider._WRITE_TIMEOUT,
+        pool=GeneralHttpClientProvider._POOL_TIMEOUT,
+    )
     _LIMITS = httpx.Limits(max_connections=None, max_keepalive_connections=0)
     _clients: dict[asyncio.AbstractEventLoop, httpx.AsyncClient] = {}
 
